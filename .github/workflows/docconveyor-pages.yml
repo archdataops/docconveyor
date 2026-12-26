@@ -1,0 +1,104 @@
+# Install as .github/workflows/docconveyor-pages.yml.
+# GitHub Settings > Pages > Source: GitHub Actions.
+# Only the dedicated Markdown content directory is published, not the repo or fixtures.
+name: Northstar Cloud documentation
+on:
+  pull_request:
+    branches: [main]
+    paths: ['docs/northstar/**', '.github/workflows/docconveyor-pages.yml']
+  push:
+    branches: [main]
+    paths: ['docs/northstar/**', '.github/workflows/docconveyor-pages.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Validate and build docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Validate approved Markdown and generate navigation
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          import shutil
+
+          source = Path('docs/northstar')
+          site = Path('_site')
+          site.mkdir(exist_ok=False)
+          if source.is_symlink():
+              raise SystemExit('Content directory must not be a symlink.')
+          pages = sorted(source.glob('*.md'))
+          names = set()
+          entries = []
+          for p in pages:
+              if not p.is_file() or p.is_symlink():
+                  raise SystemExit(f'Not a regular Markdown file: {p}')
+              if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*\.md', p.name):
+                  raise SystemExit(f'Unsafe filename: {p.name}')
+              if p.name.lower() in names or p.name.lower() in {'readme.md', '_sidebar.md', '_navbar.md'}:
+                  raise SystemExit(f'Duplicate/reserved filename: {p.name}')
+              names.add(p.name.lower())
+              text = p.read_text(encoding='utf-8')
+              title = re.search(r'^#\s+(.+)$', text, re.M)
+              if not title or not text.strip() or '\x00' in text or '\ufffd' in text:
+                  raise SystemExit(f'Invalid document or missing heading: {p.name}')
+              # Conservative smoke checks, not a complete Markdown parser or security review.
+              check = re.sub(r'<!--.*?-->', '', text, flags=re.S)
+              check = re.sub(r'(?ms)^\s*(```|~~~).*?^\s*\1\s*$', '', check)
+              check = re.sub(r'`[^`\n]+`', '', check)
+              check = re.sub(r'<https?://[^>\n]+>', '', check)
+              if re.search(r'</?[A-Za-z][^>]*>', check):
+                  raise SystemExit(f'Raw HTML requires manual cleanup: {p.name}')
+              if re.search(r'\]\(\s*(?:javascript|vbscript|data|file)\s*:', check, re.I):
+                  raise SystemExit(f'Unsafe link: {p.name}')
+              title = re.sub(r'[\[\]#<>*_`\\]', '', title.group(1)).strip()
+              entries.append(f'- [{title or p.stem}]({p.name})')
+              shutil.copyfile(p, site / p.name)
+          nav = '\n'.join(entries)
+          (site/'README.md').write_text('# Northstar Cloud\n\nТестовая документация вымышленной SaaS-платформы.\n\n' + (nav or 'Документы появятся после первого согласованного Pull Request.')+'\n', encoding='utf-8')
+          (site/'_sidebar.md').write_text('- [Главная](README.md)\n'+nav+'\n', encoding='utf-8')
+          (site/'.nojekyll').touch()
+          (site/'index.html').write_text("""<!doctype html>
+          <html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Northstar Cloud · Documentation</title><link rel="stylesheet" href="./assets/vue.css"></head>
+          <body><div id="app">Загрузка документации…</div>
+          <script>window.$docsify={name:'Northstar Cloud',loadSidebar:true,subMaxLevel:2,auto2top:true};</script>
+          <script src="./assets/docsify.min.js"></script></body></html>
+          """,encoding='utf-8')
+          print(f'Validated and staged {len(pages)} Markdown pages.')
+          PY
+      - name: Add pinned Docsify assets
+        run: |
+          npm install --prefix /tmp/docconveyor-docsify docsify@4.13.1 --ignore-scripts --no-audit --no-fund
+          mkdir -p _site/assets
+          cp /tmp/docconveyor-docsify/node_modules/docsify/lib/docsify.min.js _site/assets/
+          cp /tmp/docconveyor-docsify/node_modules/docsify/lib/themes/vue.css _site/assets/
+      - name: Configure Pages
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/configure-pages@v5
+      - name: Upload Pages artifact
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+  deploy:
+    name: Deploy GitHub Pages
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    concurrency:
+      group: docconveyor-pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
